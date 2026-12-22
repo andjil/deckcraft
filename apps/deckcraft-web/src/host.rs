@@ -36,8 +36,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use craft_web_host::web::{FileData, Host, Message};
+use craft_web_host::web::{FileData, Message};
 use deckcraft_ui_egui::{Services, SlideApp};
+
+use crate::xrm_host::{Inbound, Link}; // xrm
 
 /// The app id in the host messages (`deckcraft:ready`).
 const APP: &str = "deckcraft";
@@ -56,7 +58,7 @@ const MAX_AUTHOR_CHARS: usize = 256;
 
 #[derive(Clone)]
 pub struct Bridge {
-    host: Rc<Host>,
+    host: Rc<Link>, // xrm: the crate's `Host`, or the xrm frame transport (`xrm_host`)
     /// Files the host sent (the name, if it sent one), waiting for the next frame.
     opened: Rc<RefCell<Vec<(Option<String>, Vec<u8>)>>>,
 }
@@ -66,7 +68,7 @@ impl Bridge {
     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
     /// with downloads), or a parent on another origin.
     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
-        let host = Host::connect(APP, canvas)?;
+        let host = Link::connect(APP, canvas)?; // xrm
         // An opaque origin (a file:// page in some browsers) can't be a postMessage target.
         if host.mode() == craft_web_host::Mode::Parent && web_sys::window()?.location().origin().ok()? == "null" {
             return None;
@@ -77,6 +79,10 @@ impl Bridge {
     /// Hand saved and exported files to the host instead of downloading them, and hear the files
     /// it sends.
     pub fn connect(&self, services: &mut Services, ctx: egui::Context) {
+        self.host.set_wake({
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        }); // xrm
         self.listen(ctx);
         let bridge = self.clone();
         services.host_save = Some(Box::new(move |name: &str, bytes: &[u8], save_as: bool| bridge.post_save(name, bytes, save_as)));
@@ -112,6 +118,8 @@ impl Bridge {
         for (name, bytes) in opened {
             app.open_from_host(name.as_deref(), &bytes);
         }
+        // xrm: then the parent's commands and save confirmations (after the files it sent before them).
+        self.run_inbound(app);
     }
 
     /// After each frame: tell the host when unsaved changes appear or go away (the crate does not
@@ -145,5 +153,57 @@ impl Bridge {
             opened.borrow_mut().push((name, array.to_vec()));
             ctx.request_repaint();
         });
+    }
+}
+
+// ── xrm host extension ───────────────────────────────────────────────────────────────────────
+// Everything below is the xrm fork's addition, kept apart from the upstream bridge above so that
+// upstream changes rebase cleanly; the transport is in `xrm_host.rs`. The same section, with its
+// app's prefix, lives in gridcraft-web and wordcraft-web; the protocol is documented in the xrm
+// repo (docs/craft-host-protocol.md).
+
+impl Bridge {
+    /// The parent's messages since the last frame: commands run against the app and are answered;
+    /// a failed store makes the presentation unsaved again.
+    fn run_inbound(&self, app: &mut SlideApp) {
+        for message in self.host.take_inbound() {
+            match message {
+                Inbound::Command { id, command, params } => {
+                    let result = self.run_command(app, &command, params);
+                    self.host.post_result(&id, result);
+                }
+                Inbound::Saved { name } => log::debug!("the page stored {name}"),
+                Inbound::SaveFailed { name, error } => {
+                    log::error!("the page couldn't store {name}: {error}");
+                    app.set_status(format!("Couldn't store {name}: {error}"));
+                    // Counted as saved once handed over (`save_to_host`); a fresh copy as the saved
+                    // state makes it dirty again without touching its content.
+                    if let Some(doc) = app.session.active_mut() {
+                        doc.saved_doc = std::sync::Arc::new((*doc.doc).clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// `host.*` commands are the bridge's own; anything else is one of DeckCraft's commands
+    /// (`crates/engine/src/cmd/*`, the UI commands), as the control channel runs them.
+    fn run_command(&self, app: &mut SlideApp, command: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        match command {
+            // Save As without a picker hands the presentation to the parent (`host_save`) in the
+            // asked format, pptx unless `params.format` says deckcraft.
+            "host.save" => {
+                let format = params.get("format").and_then(serde_json::Value::as_str).unwrap_or("pptx");
+                let title = app.session.active().map(|d| d.title()).unwrap_or_else(|| "Presentation".into());
+                app.save_as_dialog(format);
+                Ok(serde_json::json!({"saved": format!("{title}.{}", if format == "pptx" { "pptx" } else { "deckcraft" })}))
+            }
+            "host.state" => Ok(serde_json::json!({
+                "dirty": app.session.documents().iter().any(|d| d.is_dirty()),
+                "title": app.session.active().map(|d| d.title()),
+                "protocol": crate::xrm_host::PROTOCOL,
+            })),
+            other => app.run(other, params),
+        }
     }
 }
